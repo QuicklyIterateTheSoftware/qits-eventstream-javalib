@@ -148,11 +148,11 @@ class EventStreamSubscriberTest {
               "ThingHappened", when, CanonicalJson.payload(new ThingHappened("still here", 1, when))));
       await(() -> !things.received().isEmpty(), "the stream to survive a garbage frame");
 
-      List<String> warnings =
-          captured.stream()
-              .filter(r -> r.getLevel().intValue() >= Level.WARNING.intValue())
-              .map(EventStreamSubscriberTest::rendered)
-              .toList();
+      // Waited for, not read once the good frame lands: the connector hands each frame to an
+      // unordered executeBlocking, so the three run concurrently and the good one can finish
+      // before either bad one has logged (qits-2842 — CI read the WARNs and found neither yet).
+      await(() -> warnings(captured).size() >= 2, "both unreadable frames to be reported");
+      List<String> warnings = warnings(captured);
       // Set-wise, not by index: each frame is handled on its own executor thread, so which warning
       // lands first is the pool's business and not a property worth asserting.
       assertEquals(2, warnings.size(), "both unreadable frames must be reported: " + warnings);
@@ -296,6 +296,13 @@ class EventStreamSubscriberTest {
     assertNull(
         StubEventsServer.awaitSubscribeFrame(Duration.ofSeconds(4)), "no further redial expected");
     assertTrue(subscriber.connected());
+  }
+
+  private static List<String> warnings(List<LogRecord> captured) {
+    return captured.stream()
+        .filter(r -> r.getLevel().intValue() >= Level.WARNING.intValue())
+        .map(EventStreamSubscriberTest::rendered)
+        .toList();
   }
 
   /**

@@ -538,6 +538,13 @@ websocket upgrade, with scripted responses and recorded requests. It is what mak
 rule survivable, and it is the thing to extend when a test needs the server to behave a new way — not
 a mock of `EventsPublisher`, which would stop the wire being under test.
 
+**Frames broadcast together are dispatched concurrently, in no order.** The subscriber's connector is
+`ExecutionModel.BLOCKING`, and websockets-next hands each frame to an *unordered* `executeBlocking`:
+measured on 3.40.1, the second of two back-to-back frames logged first in 21 runs of 50. So one
+frame's effect having landed says nothing about another's, and a test waits for each effect it
+asserts rather than reading the rest once the last frame shows up (qits-2842 — the unreadable-frame
+case read its WARNs after the good frame landed, and CI saw neither of the two).
+
 `CuttableProxy` (with `ProxiedEventsServer`, the resource that puts it in front of the stub) is the
 edge: plain TCP, `SO_LINGER 0`, so `refuse()` resets every connection on both legs and closes the
 listener, `accept()` binds the same port again, and `swallowNext(n)` resets connections after the
