@@ -5,6 +5,8 @@ import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
 import io.quarkus.websockets.next.BasicWebSocketConnector;
 import io.quarkus.websockets.next.WebSocketClientConnection;
+import io.vertx.core.Context;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -117,6 +119,15 @@ public class EventStreamSubscriber {
   /** {@link System#nanoTime()} when the far side last sent anything: a frame, a pong, the open. */
   private final AtomicLong lastHeard = new AtomicLong();
 
+  /**
+   * The last frame's dispatch: the next frame's starts when it completes, whichever way. Guarded by
+   * {@link #dispatchChainLock}, because a dropped stream and its replacement can sit on different
+   * event loops.
+   */
+  private Future<Void> dispatchChain = Future.succeededFuture();
+
+  private final Object dispatchChainLock = new Object();
+
   /** The ping timer, or -1 when none runs. */
   private volatile long pingTimer = -1;
 
@@ -203,14 +214,17 @@ public class EventStreamSubscriber {
         .baseUri(base)
         .path(STREAM_PATH)
         .addHeader("Authorization", authorization)
-        // A listener's onEvent is arbitrary application code and is allowed to block; the frame
-        // callback therefore must not run on an event loop.
-        .executionModel(BasicWebSocketConnector.ExecutionModel.BLOCKING)
+        // NON_BLOCKING, so every callback runs on the connection's event loop in arrival order —
+        // which is the only place the stream's order still exists. BLOCKING handed each frame to
+        // an UNORDERED executeBlocking, so frames ran concurrently and out of order (qits-2843).
+        // A listener is still allowed to block: onTextMessage only queues, and the queue drains on
+        // a worker thread, one frame at a time (enqueue).
+        .executionModel(BasicWebSocketConnector.ExecutionModel.NON_BLOCKING)
         .onOpen(this::onOpen)
         .onTextMessage(
             (open, text) -> {
               heard();
-              dispatcher.dispatch(text);
+              enqueue(text);
             })
         .onPong((open, data) -> heard())
         .onError((open, failure) -> LOG.debugf("event stream error: %s", failure.toString()))
@@ -237,7 +251,50 @@ public class EventStreamSubscriber {
     heard();
     connection.set(opened);
     consecutiveFailures.set(0);
-    subscribe(opened);
+    // Off the event loop: the subscribe frame asks every raw and durable listener's signatures(),
+    // which is application code and not promised to be non-blocking.
+    vertx.executeBlocking(
+        () -> {
+          subscribe(opened);
+          return null;
+        },
+        false);
+  }
+
+  /**
+   * Queue one frame behind every frame that arrived before it, and dispatch it on a worker thread
+   * once they are done (qits-2843). Called on the connection's event loop, so the call order IS the
+   * stream order; the chain is what keeps it on the way to the listeners.
+   *
+   * <p><b>One frame at a time, in stream order, and that is a contract.</b> Each frame's dispatch is
+   * a link in one future chain, and a link starts only once the one before it has completed, so two
+   * frames are never dispatched at once and never overtake one another. The chain is the
+   * subscriber's rather than the connection's, which is the same thing for every frame that can
+   * still arrive: a dropped stream's late frames stay ahead of its replacement's.
+   *
+   * <p><b>A failure does not wedge it.</b> {@code transform} runs on failure as well as success, so
+   * a dispatch that threw past {@link EventDispatcher#dispatch}'s own containment — it never should
+   * — costs that frame alone. What does hold the chain is a listener that never returns: the trade
+   * the README states, and why anything slow belongs on the listener's own executor.
+   *
+   * <p>Each frame is dispatched on the duplicated context the connector made for it, so a frame
+   * keeps a context of its own exactly as it did when the connector ran it.
+   */
+  void enqueue(String text) {
+    Context frameContext = vertx.getOrCreateContext();
+    synchronized (dispatchChainLock) {
+      dispatchChain =
+          dispatchChain.transform(
+              previous ->
+                  frameContext.executeBlocking(
+                      () -> {
+                        dispatcher.dispatch(text);
+                        return null;
+                      },
+                      false));
+      dispatchChain.onFailure(
+          failure -> LOG.errorf(failure, "event stream dispatch failed past its containment"));
+    }
   }
 
   private void onClose(WebSocketClientConnection closed, String reason) {

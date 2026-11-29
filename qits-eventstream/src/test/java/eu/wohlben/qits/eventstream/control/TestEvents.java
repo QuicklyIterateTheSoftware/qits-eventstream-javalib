@@ -221,6 +221,86 @@ public final class TestEvents {
     }
   }
 
+  /**
+   * A third listener on {@link ThingHappened}, armed by the ordering test and inert otherwise
+   * (qits-2843): it records the order frames reach it in and whether two of them were ever inside
+   * {@code onEvent} at once, and it can be told to dawdle over one frame and throw on another.
+   *
+   * <p>On {@link ThingHappened}, disarmed by default and outside {@link #deliveries()} for the same
+   * reasons as {@link CausationProbeListener}: a new signature would change the subscription set
+   * every suite asserts, and a new "typed" entry would change the dispatch-order record.
+   */
+  @ApplicationScoped
+  public static class SerialProbeListener implements QitsEventListener<ThingHappened> {
+
+    private final AtomicBoolean armed = new AtomicBoolean();
+    private final List<String> order = new CopyOnWriteArrayList<>();
+    private final java.util.concurrent.atomic.AtomicInteger inside =
+        new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger mostInside =
+        new java.util.concurrent.atomic.AtomicInteger();
+    private volatile String slowOn;
+    private volatile Duration slowFor = Duration.ZERO;
+    private volatile String throwOn;
+
+    @Override
+    public Class<ThingHappened> eventType() {
+      return ThingHappened.class;
+    }
+
+    @Override
+    public void onEvent(ThingHappened event) {
+      if (!armed.get()) {
+        return;
+      }
+      int now = inside.incrementAndGet();
+      mostInside.accumulateAndGet(now, Math::max);
+      try {
+        if (event.what().equals(slowOn)) {
+          try {
+            Thread.sleep(slowFor.toMillis());
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }
+        order.add(event.what());
+        if (event.what().equals(throwOn)) {
+          throw new IllegalStateException("a listener that fails on " + event.what());
+        }
+      } finally {
+        inside.decrementAndGet();
+      }
+    }
+
+    /** Record from now on; sleep {@code delay} inside the frame named {@code slow}, throw on {@code fail}. */
+    public void arm(String slow, Duration delay, String fail) {
+      slowOn = slow;
+      slowFor = delay;
+      throwOn = fail;
+      armed.set(true);
+    }
+
+    /** The {@code what} of each frame, in the order this listener finished with them. */
+    public List<String> order() {
+      return List.copyOf(order);
+    }
+
+    /** The most calls ever inside {@code onEvent} at once. One is serial; more is the bug. */
+    public int mostAtOnce() {
+      return mostInside.get();
+    }
+
+    public void reset() {
+      armed.set(false);
+      order.clear();
+      inside.set(0);
+      mostInside.set(0);
+      slowOn = null;
+      slowFor = Duration.ZERO;
+      throwOn = null;
+    }
+  }
+
   /** The second listener, on the second type. */
   @ApplicationScoped
   public static class OtherThingListener implements QitsEventListener<OtherThingHappened> {

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.eventstream.control.TestEvents.OtherThingListener;
+import eu.wohlben.qits.eventstream.control.TestEvents.SerialProbeListener;
 import eu.wohlben.qits.eventstream.control.TestEvents.ThingHappened;
 import eu.wohlben.qits.eventstream.control.TestEvents.ThingListener;
 import io.quarkus.test.common.WithTestResource;
@@ -56,11 +57,13 @@ class EventStreamSubscriberTest {
   @Inject EventDispatcher dispatcher;
   @Inject ThingListener things;
   @Inject OtherThingListener otherThings;
+  @Inject SerialProbeListener serial;
 
   @BeforeEach
   void resetListeners() {
     things.reset();
     otherThings.reset();
+    serial.reset();
     await(subscriber::connected, "the stream to be up");
   }
 
@@ -107,6 +110,30 @@ class EventStreamSubscriberTest {
   }
 
   /**
+   * qits-2843: frames on one connection reach listeners one at a time and in stream order. The first
+   * frame dawdles inside its listener, which is what gave the connector's old unordered hand-off
+   * room to run the rest beside it and ahead of it; the third throws, which must cost that frame and
+   * not the queue behind it.
+   */
+  @Test
+  void backToBackFramesAreHandledInStreamOrderAndNeverAtOnce() {
+    List<String> sent = List.of("f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7");
+    serial.arm("f0", Duration.ofMillis(400), "f2");
+    Instant when = Instant.parse("2026-11-29T21:00:00Z");
+    for (String what : sent) {
+      StubEventsServer.broadcast(
+          frame("ThingHappened", when, CanonicalJson.payload(new ThingHappened(what, 1, when))));
+    }
+
+    await(() -> serial.order().size() == sent.size(), "every frame to reach the probe");
+    assertEquals(sent, serial.order(), "frames must be handled in the order they were sent");
+    assertEquals(1, serial.mostAtOnce(), "two frames must never be inside onEvent at once");
+    // Every listener on the frame sees that order, not only the one that dawdled.
+    await(() -> things.received().size() == sent.size(), "the recorder to see every frame");
+    assertEquals(sent, things.received().stream().map(ThingHappened::what).toList());
+  }
+
+  /**
    * Dropped, and <b>loud about it</b>. The level is the assertion: this was a DEBUG, and a native
    * image that could not bind {@link EventFrame} at all therefore consumed every frame in silence
    * for as long as it ran. A frame the subscriber asked for and cannot read is a defect signal —
@@ -148,13 +175,13 @@ class EventStreamSubscriberTest {
               "ThingHappened", when, CanonicalJson.payload(new ThingHappened("still here", 1, when))));
       await(() -> !things.received().isEmpty(), "the stream to survive a garbage frame");
 
-      // Waited for, not read once the good frame lands: the connector hands each frame to an
-      // unordered executeBlocking, so the three run concurrently and the good one can finish
-      // before either bad one has logged (qits-2842 — CI read the WARNs and found neither yet).
+      // Waited for, not read once the good frame lands. Frames are dispatched in stream order now
+      // (qits-2843), so the WARNs do precede the good frame; the wait stays because it asserts the
+      // effect itself rather than leaning on that order (qits-2842 — under the old concurrent
+      // dispatch, CI read the WARNs and found neither yet).
       await(() -> warnings(captured).size() >= 2, "both unreadable frames to be reported");
       List<String> warnings = warnings(captured);
-      // Set-wise, not by index: each frame is handled on its own executor thread, so which warning
-      // lands first is the pool's business and not a property worth asserting.
+      // Set-wise, not by index: the order is the ordering test's property, not this one's.
       assertEquals(2, warnings.size(), "both unreadable frames must be reported: " + warnings);
       assertTrue(
           warnings.stream().anyMatch(w -> w.contains("ThingHappened " + id)),

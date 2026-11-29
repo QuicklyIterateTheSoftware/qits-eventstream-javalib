@@ -538,12 +538,20 @@ websocket upgrade, with scripted responses and recorded requests. It is what mak
 rule survivable, and it is the thing to extend when a test needs the server to behave a new way — not
 a mock of `EventsPublisher`, which would stop the wire being under test.
 
-**Frames broadcast together are dispatched concurrently, in no order.** The subscriber's connector is
-`ExecutionModel.BLOCKING`, and websockets-next hands each frame to an *unordered* `executeBlocking`:
-measured on 3.40.1, the second of two back-to-back frames logged first in 21 runs of 50. So one
-frame's effect having landed says nothing about another's, and a test waits for each effect it
-asserts rather than reading the rest once the last frame shows up (qits-2842 — the unreadable-frame
-case read its WARNs after the good frame landed, and CI saw neither of the two).
+**Frames broadcast together are dispatched one at a time, in stream order (qits-2843).** It used to
+be otherwise, and the way it was is the trap: with the connector at `ExecutionModel.BLOCKING`,
+websockets-next hands each frame to an *unordered* `executeBlocking`, and measured on 3.40.1 the
+second of two back-to-back frames logged first in 21 runs of 50. So the connector is
+`NON_BLOCKING` — its callbacks run on the connection's event loop, in arrival order — and
+`EventStreamSubscriber#enqueue` chains each frame's dispatch onto the last one's completion, on a
+worker. Do not move the connector back to `BLOCKING` or `VIRTUAL_THREAD`: the order is gone before
+any callback of ours runs, and `backToBackFramesAreHandledInStreamOrderAndNeverAtOnce` fails. Nor
+reach for `executeBlocking(…, true)` on the frame's context: each frame gets a fresh duplicated
+context, and in Vert.x 4.5 an ordered task on a duplicate queues on its *root* context, shared with
+everything else on that event loop. A test still waits for each effect it asserts rather than
+reading the rest once the last frame shows up (qits-2842 — the unreadable-frame case read its WARNs
+after the good frame landed, and CI saw neither of the two): order holds per frame's *dispatch*, and
+a listener that hands work to its own executor gives it up again.
 
 `CuttableProxy` (with `ProxiedEventsServer`, the resource that puts it in front of the stub) is the
 edge: plain TCP, `SO_LINGER 0`, so `refuse()` resets every connection on both legs and closes the
