@@ -109,7 +109,10 @@ class EdgeSwitchoverTest extends EventstreamTestSupport {
     publish("e2", T0.plusSeconds(2), true);
     edge.refuse();
     await(() -> !subscriber.connected(), "the subscriber to notice the cut");
-    assertEquals(0, StubEventsServer.openStreams(), "the cut reached the far side too");
+    // The cut is two resets on two legs, each observed on its own event loop: the subscriber seeing
+    // its leg die says nothing about whether the stub has yet seen the other (qits-2828). Wait for
+    // the far side before e3, which is only "broadcast to nobody" once it has.
+    await(() -> StubEventsServer.openStreams() == 0, "the cut to reach the far side too");
 
     publish("e3", T0.plusSeconds(3), true); // broadcast to nobody: no stream is open
     assertEquals(

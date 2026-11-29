@@ -6,10 +6,12 @@ import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.NetServerOptions;
 import io.vertx.core.net.NetSocket;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A TCP proxy standing in for the edge between this library and qits-events, with the three things
@@ -57,11 +59,24 @@ final class CuttableProxy implements AutoCloseable {
     return accepted.get();
   }
 
-  /** Reset every open connection, both legs. The listening socket stays up. */
+  /**
+   * Reset every open connection, both legs, and return once every one of those closes has run. The
+   * listening socket stays up.
+   *
+   * <p>Waiting is the point (qits-2828): {@code NetSocket.close()} called from the test thread only
+   * schedules the close on the proxy's event loop, so without the join a caller could watch the
+   * client leg die while the upstream leg — the one qits-events sees — was still open. What the far
+   * side makes of the reset it is sent is its own loop's business; {@code StubEventsServer
+   * .openStreams()} is how a test waits for that.
+   */
   void cut() {
+    List<io.vertx.core.Future<Void>> closes = new ArrayList<>();
     for (NetSocket socket : List.copyOf(live)) {
-      socket.close();
+      // A socket that is already closing answers with a failed close; the cut wants it closed,
+      // which it then is, so the failure is no news.
+      closes.add(socket.close().otherwiseEmpty());
     }
+    join(io.vertx.core.Future.join(closes));
   }
 
   /** Cut everything and stop listening: a dial now gets connection refused. */
@@ -113,6 +128,18 @@ final class CuttableProxy implements AutoCloseable {
       inbound.closeHandler(v -> live.remove(inbound));
       return;
     }
+    // Installed before the upstream dial, so a cut that lands while the dial is in flight still
+    // takes the inbound leg out of {@code live} — which is how the dial, once it completes, knows
+    // to close its leg instead of forwarding over it (qits-2828).
+    AtomicReference<NetSocket> upLeg = new AtomicReference<>();
+    inbound.closeHandler(
+        v -> {
+          live.remove(inbound);
+          NetSocket up = upLeg.get();
+          if (up != null) {
+            up.close();
+          }
+        });
     inbound.pause();
     upstream
         .connect(targetPort, "127.0.0.1")
@@ -125,13 +152,16 @@ final class CuttableProxy implements AutoCloseable {
               }
               NetSocket up = connected.result();
               live.add(up);
+              upLeg.set(up);
+              if (!live.contains(inbound)) {
+                // Cut while the upstream dial was in flight: nothing else would ever close this
+                // leg, and it would sit on the far side as an orphan stream a later case counts.
+                live.remove(up);
+                up.close();
+                return;
+              }
               inbound.handler(up::write);
               up.handler(inbound::write);
-              inbound.closeHandler(
-                  v -> {
-                    live.remove(inbound);
-                    up.close();
-                  });
               up.closeHandler(
                   v -> {
                     live.remove(up);

@@ -541,7 +541,10 @@ a mock of `EventsPublisher`, which would stop the wire being under test.
 `CuttableProxy` (with `ProxiedEventsServer`, the resource that puts it in front of the stub) is the
 edge: plain TCP, `SO_LINGER 0`, so `refuse()` resets every connection on both legs and closes the
 listener, `accept()` binds the same port again, and `swallowNext(n)` resets connections after the
-request went out. `EdgeSwitchoverTest` drives it, and installs a hand-built `EventsPublisher` with
+request went out. A cut returns once the proxy's own closes have run, but the stub sees each reset on its own
+event loop, later: a test that needs the far side gone waits for `StubEventsServer.openStreams() == 0`
+rather than asserting it the moment the client notices (qits-2828 — that assertion failed 5 runs in 50).
+`EdgeSwitchoverTest` drives it, and installs a hand-built `EventsPublisher` with
 `QuarkusMock` where the bus itself has to retry against it. A test aimed at a closed port stays on loopback,
 which qits-http-core's retry policy never retries — the proxy cases opt in with
 `RetryPolicy.standard().withLoopbackRetries()` on a hand-built client. A hand-built client has
