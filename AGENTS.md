@@ -292,7 +292,10 @@ review. Its javadoc argues the widening.
   runs for a frame it wants, each listener gets it once, and containment is symmetric — a throw out
   of `onFrame`, or out of `signatures()`, costs that listener and nobody else, exactly as a throw
   out of `onEvent` does, because the caller is still a socket callback. **Causation is identical
-  too**: every path runs inside the *same single* `CausationScope` of the arriving frame's id.
+  too**: every path runs inside a `CausationScope` of the arriving frame's id — one per delivery,
+  since on the live path each listener's delivery runs on its own lane (qits-2843). Live, "typed,
+  raw, durable" is the order deliveries are *queued* in; lanes run independently, so it is a call
+  order only on the synchronous `dispatch`.
 - **A durable listener's guarantee is exactly-once EFFECT, and every word of that is load-bearing.**
   Not exactly-once delivery: a handler can be *called* twice for one event, and the second call is
   the retry of one whose transaction rolled back. What happens once is the commit.
@@ -538,20 +541,34 @@ websocket upgrade, with scripted responses and recorded requests. It is what mak
 rule survivable, and it is the thing to extend when a test needs the server to behave a new way — not
 a mock of `EventsPublisher`, which would stop the wire being under test.
 
-**Frames broadcast together are dispatched one at a time, in stream order (qits-2843).** It used to
-be otherwise, and the way it was is the trap: with the connector at `ExecutionModel.BLOCKING`,
-websockets-next hands each frame to an *unordered* `executeBlocking`, and measured on 3.40.1 the
-second of two back-to-back frames logged first in 21 runs of 50. So the connector is
-`NON_BLOCKING` — its callbacks run on the connection's event loop, in arrival order — and
-`EventStreamSubscriber#enqueue` chains each frame's dispatch onto the last one's completion, on a
-worker. Do not move the connector back to `BLOCKING` or `VIRTUAL_THREAD`: the order is gone before
-any callback of ours runs, and `backToBackFramesAreHandledInStreamOrderAndNeverAtOnce` fails. Nor
-reach for `executeBlocking(…, true)` on the frame's context: each frame gets a fresh duplicated
-context, and in Vert.x 4.5 an ordered task on a duplicate queues on its *root* context, shared with
-everything else on that event loop. A test still waits for each effect it asserts rather than
-reading the rest once the last frame shows up (qits-2842 — the unreadable-frame case read its WARNs
-after the good frame landed, and CI saw neither of the two): order holds per frame's *dispatch*, and
-a listener that hands work to its own executor gives it up again.
+**Each listener gets a connection's frames one at a time, in stream order, on a lane of its own
+(qits-2843).** It used to be otherwise, and the way it was is the trap: with the connector at
+`ExecutionModel.BLOCKING`, websockets-next hands each frame to an *unordered* `executeBlocking`, and
+measured on 3.40.1 the second of two back-to-back frames logged first in 21 runs of 50. So the
+connector is `NON_BLOCKING`, whose callbacks run on the connection's event loop in arrival order.
+`EventStreamSubscriber#enqueue` chains each frame's *routing* onto the last one's, on a worker, and
+`EventDispatcher#offer` routes the frame and queues each wanting listener's delivery on that
+listener's `Lane`, a future chain of its own. The routing chain runs no listener body, so one slow
+listener holds back only its own lane. A connection-wide queue was the first cut and was rejected for
+exactly that: qits-projects' `ReleaseRequestHeadListener` makes 60 s git-host calls inline, and a
+single queue would have stalled the desk triggers and lease events in the same service behind them.
+
+Do not move the connector back to `BLOCKING` or `VIRTUAL_THREAD`: the order is gone before any
+callback of ours runs. Nor reach for `executeBlocking(…, true)` on the frame's context: each frame
+gets a fresh duplicated context, and in Vert.x 4.5 an ordered task on a duplicate queues on its
+*root* context, which it shares with everything else on that event loop.
+`eachListenerHandlesFramesInStreamOrderNeverAtOnceAndUnheldByAnother` holds one listener inside the
+first frame and asserts the other listener still gets every frame, and that the held one then gets
+them all in order, never two at once. `EventDispatcher#dispatch` is the synchronous twin: the same
+routing and deliveries on the calling thread, which is what the suites driving the dispatcher
+directly use. It is also the only place where "typed, raw, durable" is a call order, not just a
+queueing order.
+
+A test still waits for each effect it asserts, rather than reading the rest once the last frame
+shows up. In qits-2842 the unreadable-frame case read its WARNs after the good frame landed, and CI
+saw neither of the two. Order holds per listener only. Two listeners, or a listener and the log, are
+not ordered against each other, and a listener that hands work to its own executor gives up the
+order again.
 
 `CuttableProxy` (with `ProxiedEventsServer`, the resource that puts it in front of the stub) is the
 edge: plain TCP, `SO_LINGER 0`, so `refuse()` resets every connection on both legs and closes the

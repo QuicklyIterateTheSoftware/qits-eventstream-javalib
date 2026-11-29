@@ -120,7 +120,7 @@ public class EventStreamSubscriber {
   private final AtomicLong lastHeard = new AtomicLong();
 
   /**
-   * The last frame's dispatch: the next frame's starts when it completes, whichever way. Guarded by
+   * The last frame's routing: the next frame's starts when it completes, whichever way. Guarded by
    * {@link #dispatchChainLock}, because a dropped stream and its replacement can sit on different
    * event loops.
    */
@@ -217,8 +217,8 @@ public class EventStreamSubscriber {
         // NON_BLOCKING, so every callback runs on the connection's event loop in arrival order —
         // which is the only place the stream's order still exists. BLOCKING handed each frame to
         // an UNORDERED executeBlocking, so frames ran concurrently and out of order (qits-2843).
-        // A listener is still allowed to block: onTextMessage only queues, and the queue drains on
-        // a worker thread, one frame at a time (enqueue).
+        // A listener is still allowed to block: onTextMessage only queues the frame for routing,
+        // and each listener's deliveries run on a worker, on a lane of its own (enqueue).
         .executionModel(BasicWebSocketConnector.ExecutionModel.NON_BLOCKING)
         .onOpen(this::onOpen)
         .onTextMessage(
@@ -262,23 +262,20 @@ public class EventStreamSubscriber {
   }
 
   /**
-   * Queue one frame behind every frame that arrived before it, and dispatch it on a worker thread
-   * once they are done (qits-2843). Called on the connection's event loop, so the call order IS the
-   * stream order; the chain is what keeps it on the way to the listeners.
+   * Route one frame once every frame that arrived before it has been routed, on a worker thread
+   * (qits-2843). Called on the connection's event loop, so the call order IS the stream order; the
+   * chain is what keeps it as far as {@link EventDispatcher#offer}, which queues each wanting
+   * listener's delivery on that listener's own lane.
    *
-   * <p><b>One frame at a time, in stream order, and that is a contract.</b> Each frame's dispatch is
-   * a link in one future chain, and a link starts only once the one before it has completed, so two
-   * frames are never dispatched at once and never overtake one another. The chain is the
-   * subscriber's rather than the connection's, which is the same thing for every frame that can
-   * still arrive: a dropped stream's late frames stay ahead of its replacement's.
+   * <p><b>This chain routes; it does not deliver.</b> A link reads the frame and asks listeners for
+   * their {@code signatures()}, and runs no listener body, so it is never held up by a slow listener
+   * — that cost lands on the slow listener's lane alone. The chain is the subscriber's rather than
+   * the connection's, which is the same thing for every frame that can still arrive: a dropped
+   * stream's late frames stay ahead of its replacement's.
    *
    * <p><b>A failure does not wedge it.</b> {@code transform} runs on failure as well as success, so
-   * a dispatch that threw past {@link EventDispatcher#dispatch}'s own containment — it never should
-   * — costs that frame alone. What does hold the chain is a listener that never returns: the trade
-   * the README states, and why anything slow belongs on the listener's own executor.
-   *
-   * <p>Each frame is dispatched on the duplicated context the connector made for it, so a frame
-   * keeps a context of its own exactly as it did when the connector ran it.
+   * a routing step that threw past {@link EventDispatcher}'s own containment — it never should —
+   * costs that frame alone.
    */
   void enqueue(String text) {
     Context frameContext = vertx.getOrCreateContext();
@@ -288,12 +285,12 @@ public class EventStreamSubscriber {
               previous ->
                   frameContext.executeBlocking(
                       () -> {
-                        dispatcher.dispatch(text);
+                        dispatcher.offer(text);
                         return null;
                       },
                       false));
       dispatchChain.onFailure(
-          failure -> LOG.errorf(failure, "event stream dispatch failed past its containment"));
+          failure -> LOG.errorf(failure, "event stream routing failed past its containment"));
     }
   }
 

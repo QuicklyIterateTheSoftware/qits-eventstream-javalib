@@ -99,16 +99,22 @@ sees what is broadcast while it is connected, and events that occurred during a 
 replayed. So a listener may do anything that tolerates being skipped, and nothing that must happen
 exactly once — for that, see *Consuming durably* below.
 
-`onEvent` runs on a worker thread, **one frame at a time and in stream order**: the next frame is
-dispatched only once every listener has returned from the one before it, so a listener never sees two
-calls at once and never sees a later event first (qits-2843). A throw is logged and swallowed rather
-than taking the socket down, and costs that frame only — the frames behind it are still delivered.
+`onEvent` runs on a worker thread, **one frame at a time and in stream order, per listener**: each
+listener has a lane of its own, and its next frame is delivered only once it has returned from the
+one before, so a listener never sees two calls at once and never sees a later event first
+(qits-2843). Different listeners run independently of one another. A throw is logged and swallowed
+rather than taking the socket down, and costs that frame only — the frames behind it on that
+listener's lane are still delivered.
 
-The price of that order is that **a slow listener holds back the whole stream**, for every listener
-in the process: a frame that blocks for seconds delays the next one by seconds, and one that never
-returns stops live delivery for good. Anything slow belongs on the listener's own executor — see
-*Causation* below for what that costs and how to pay it. What a hand-off gives up is exactly the
-order: two events handed to a pool may run in either order again.
+The price of that order is that **a slow listener holds back its own stream**: a frame that blocks
+for seconds delays that listener's next frame by seconds, and one that never returns stops that
+listener's live delivery for good. Every other listener in the process carries on. Anything slow
+still belongs on the listener's own executor — see *Causation* below for what that costs and how to
+pay it — and what a hand-off gives up is exactly the order: two events handed to a pool may run in
+either order again.
+
+Because lanes are independent, **two listeners are not ordered against each other**: on one frame,
+neither may assume the other has already seen it.
 
 ### Consuming frames instead of types
 
@@ -130,7 +136,9 @@ return `Set.of(ALL)` once and filter for itself.**
 
 Dispatch order is **typed first, raw second**, and it is a contract rather than an accident. Both
 run for a frame both want, each listener gets it once, and containment is symmetric: a throw out of
-`onFrame`, or out of `signatures()`, costs that listener and nobody else.
+`onFrame`, or out of `signatures()`, costs that listener and nobody else. Live, the order is the
+order each frame's deliveries are queued in: every listener runs on its own lane, so a typed
+listener still busy with an earlier frame can see this one after a raw listener has.
 
 ### Consuming durably
 
@@ -172,7 +180,7 @@ Four things follow, and each of them has bitten somebody:
 - **Only selected events are stored.** The watermark is what makes that safe: catch-up re-reads only
   what is above it, so widening a predicate later cannot resurrect ancient history. Claims below the
   watermark are pruned.
-- **Ordering is yours.** Live frames arrive in stream order, and a sweep pages the log in log order,
+- **Ordering is yours.** Live frames reach each listener in stream order, and a sweep pages the log in log order,
   but the two channels are not ordered against each other: catch-up delivers late and out of stream
   order relative to live frames, and the library does not reorder. A handler whose effect is last-writer-wins must check the tip before
   acting — deploy only if this build is still the newest green one for its repository and branch.

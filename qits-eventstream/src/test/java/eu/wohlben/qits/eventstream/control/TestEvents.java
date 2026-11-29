@@ -224,7 +224,8 @@ public final class TestEvents {
   /**
    * A third listener on {@link ThingHappened}, armed by the ordering test and inert otherwise
    * (qits-2843): it records the order frames reach it in and whether two of them were ever inside
-   * {@code onEvent} at once, and it can be told to dawdle over one frame and throw on another.
+   * {@code onEvent} at once, and it can be told to hold one frame until released and to throw on
+   * another.
    *
    * <p>On {@link ThingHappened}, disarmed by default and outside {@link #deliveries()} for the same
    * reasons as {@link CausationProbeListener}: a new signature would change the subscription set
@@ -233,14 +234,17 @@ public final class TestEvents {
   @ApplicationScoped
   public static class SerialProbeListener implements QitsEventListener<ThingHappened> {
 
+    /** Bounds a hold, so a test that forgets to release fails rather than hanging the lane. */
+    private static final Duration MOST_HOLD = Duration.ofSeconds(10);
+
     private final AtomicBoolean armed = new AtomicBoolean();
     private final List<String> order = new CopyOnWriteArrayList<>();
     private final java.util.concurrent.atomic.AtomicInteger inside =
         new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger mostInside =
         new java.util.concurrent.atomic.AtomicInteger();
-    private volatile String slowOn;
-    private volatile Duration slowFor = Duration.ZERO;
+    private final AtomicReference<CountDownLatch> release = new AtomicReference<>();
+    private volatile String holdOn;
     private volatile String throwOn;
 
     @Override
@@ -256,9 +260,10 @@ public final class TestEvents {
       int now = inside.incrementAndGet();
       mostInside.accumulateAndGet(now, Math::max);
       try {
-        if (event.what().equals(slowOn)) {
+        CountDownLatch held = release.get();
+        if (event.what().equals(holdOn) && held != null) {
           try {
-            Thread.sleep(slowFor.toMillis());
+            held.await(MOST_HOLD.toMillis(), TimeUnit.MILLISECONDS);
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
           }
@@ -272,17 +277,30 @@ public final class TestEvents {
       }
     }
 
-    /** Record from now on; sleep {@code delay} inside the frame named {@code slow}, throw on {@code fail}. */
-    public void arm(String slow, Duration delay, String fail) {
-      slowOn = slow;
-      slowFor = delay;
+    /** Record from now on; hold inside the frame named {@code hold} until {@link #release()}, throw on {@code fail}. */
+    public void arm(String hold, String fail) {
+      holdOn = hold;
       throwOn = fail;
+      release.set(new CountDownLatch(1));
       armed.set(true);
+    }
+
+    /** Let the held frame go. */
+    public void release() {
+      CountDownLatch held = release.get();
+      if (held != null) {
+        held.countDown();
+      }
     }
 
     /** The {@code what} of each frame, in the order this listener finished with them. */
     public List<String> order() {
       return List.copyOf(order);
+    }
+
+    /** How many calls are inside {@code onEvent} right now. */
+    public int insideNow() {
+      return inside.get();
     }
 
     /** The most calls ever inside {@code onEvent} at once. One is serial; more is the bug. */
@@ -291,12 +309,13 @@ public final class TestEvents {
     }
 
     public void reset() {
+      release();
       armed.set(false);
       order.clear();
       inside.set(0);
       mostInside.set(0);
-      slowOn = null;
-      slowFor = Duration.ZERO;
+      release.set(null);
+      holdOn = null;
       throwOn = null;
     }
   }

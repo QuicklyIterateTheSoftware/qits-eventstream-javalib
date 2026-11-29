@@ -110,27 +110,35 @@ class EventStreamSubscriberTest {
   }
 
   /**
-   * qits-2843: frames on one connection reach listeners one at a time and in stream order. The first
-   * frame dawdles inside its listener, which is what gave the connector's old unordered hand-off
-   * room to run the rest beside it and ahead of it; the third throws, which must cost that frame and
-   * not the queue behind it.
+   * qits-2843: each listener sees a connection's frames one at a time and in stream order, on a lane
+   * of its own. The probe is held inside the first frame, which is what gave the connector's old
+   * unordered hand-off room to run the rest beside it and ahead of it; the third throws, which must
+   * cost that frame and not the lane behind it. Meanwhile the recorder, a second listener on the
+   * same frames, must get every one of them — a held listener holds back only itself.
    */
   @Test
-  void backToBackFramesAreHandledInStreamOrderAndNeverAtOnce() {
+  void eachListenerHandlesFramesInStreamOrderNeverAtOnceAndUnheldByAnother() {
     List<String> sent = List.of("f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7");
-    serial.arm("f0", Duration.ofMillis(400), "f2");
-    Instant when = Instant.parse("2026-11-29T21:00:00Z");
-    for (String what : sent) {
-      StubEventsServer.broadcast(
-          frame("ThingHappened", when, CanonicalJson.payload(new ThingHappened(what, 1, when))));
+    serial.arm("f0", "f2");
+    try {
+      Instant when = Instant.parse("2026-11-29T21:00:00Z");
+      for (String what : sent) {
+        StubEventsServer.broadcast(
+            frame("ThingHappened", when, CanonicalJson.payload(new ThingHappened(what, 1, when))));
+      }
+
+      // The probe is still inside f0, and the recorder is not waiting for it.
+      await(() -> things.received().size() == sent.size(), "the recorder to see every frame");
+      assertEquals(sent, things.received().stream().map(ThingHappened::what).toList());
+      assertEquals(List.of(), serial.order(), "the held listener must still be inside f0");
+      assertEquals(1, serial.insideNow(), "only f0 may be inside the held listener");
+    } finally {
+      serial.release();
     }
 
     await(() -> serial.order().size() == sent.size(), "every frame to reach the probe");
     assertEquals(sent, serial.order(), "frames must be handled in the order they were sent");
     assertEquals(1, serial.mostAtOnce(), "two frames must never be inside onEvent at once");
-    // Every listener on the frame sees that order, not only the one that dawdled.
-    await(() -> things.received().size() == sent.size(), "the recorder to see every frame");
-    assertEquals(sent, things.received().stream().map(ThingHappened::what).toList());
   }
 
   /**

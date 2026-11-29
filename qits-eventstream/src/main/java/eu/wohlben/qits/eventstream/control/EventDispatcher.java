@@ -7,6 +7,9 @@ import eu.wohlben.qits.eventstream.QitsEvent;
 import eu.wohlben.qits.eventstream.QitsEventListener;
 import eu.wohlben.qits.eventstream.QitsRawEventListener;
 import eu.wohlben.qits.http.ChainContext;
+import io.vertx.core.Context;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Any;
@@ -20,6 +23,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -63,6 +67,13 @@ import org.jboss.logging.Logger;
  * each listener gets it once, and a throw anywhere in either is contained, so neither path can
  * shorten the other.
  *
+ * <p><b>Live, that order is the order deliveries are queued in, not a call order (qits-2843).</b>
+ * {@link #offer} gives every listener a lane of its own — one delivery at a time, in stream order —
+ * and lanes run independently, so one slow listener holds back only itself. A typed listener's
+ * delivery of a frame is queued before a raw one's, but it may run after it, while the typed lane is
+ * still busy with an earlier frame. Only {@link #dispatch}, which runs every delivery in turn on the
+ * calling thread, makes it a call order.
+ *
  * <p><b>Durable listeners are last, and they are the only path that touches a database.</b> Their
  * arrival goes through {@link DurableFunnel} rather than straight to the bean — one transaction that
  * claims the event and calls the handler — so a live frame and a caught-up row are the same code
@@ -83,6 +94,11 @@ public class EventDispatcher {
   @Inject @Any Instance<QitsDurableEventListener> durableListenerBeans;
 
   @Inject DurableFunnel funnel;
+
+  @Inject Vertx vertx;
+
+  /** Each listener's live lane, keyed by the bean instance and made on its first frame. */
+  private final Map<Object, Lane> lanes = new ConcurrentHashMap<>();
 
   /** Signature → the listeners wanting it. Sorted, so the subscribe frame is stable across boots. */
   private final Map<String, List<QitsEventListener<?>>> bySignature = new TreeMap<>();
@@ -173,7 +189,9 @@ public class EventDispatcher {
   }
 
   /**
-   * Route one frame. Never throws: the caller is a socket callback, and neither an unparseable
+   * Route one frame and deliver it to every wanting listener in turn, on the calling thread — the
+   * synchronous twin of {@link #offer}, running the same routing and the same per-listener
+   * deliveries without the lanes. Never throws: the caller is a socket callback, and neither an unparseable
    * frame, an unknown signature, a payload that will not deserialize nor a listener that threw may
    * take the connection down — losing one event is the designed failure here, losing the stream is
    * not.
@@ -185,23 +203,62 @@ public class EventDispatcher {
    * deserialize {@link EventFrame} at all said <em>nothing</em>, on every frame, for as long as it
    * ran. Dropping it stays right; being quiet about it did not.
    *
-   * <p><b>The listener loop runs inside {@link CausationScope} of the arriving frame's id</b>, so an
+   * <p><b>Every delivery runs inside {@link CausationScope} of the arriving frame's id</b>, so an
    * event a listener publishes while consuming records this one as its parent with nobody passing an
-   * argument. One scope for the whole loop rather than one per listener: every listener on a frame
-   * is running because of the same arrival, so they see the same cause — <b>and that is one scope
-   * across both paths</b>, since a raw listener consumes the same arrival for the same reason. The
-   * scope is unwound before this method returns — including when a listener throws, since {@code
-   * with} restores in a {@code finally} — which is what keeps a stale parent off the next frame on a
-   * worker thread that is reused for the life of the process.
+   * argument. Every listener on a frame is running because of the same arrival, so they all see the
+   * same cause — <b>across all three paths</b>, since a raw or durable listener consumes the same
+   * arrival for the same reason. The scope is one per delivery, because on the live path each
+   * listener's delivery runs on its own lane, and it is unwound when that delivery returns —
+   * including when the listener throws, since {@code with} restores in a {@code finally} — which is
+   * what keeps a stale parent off the next frame on a worker thread that is reused for the life of
+   * the process.
    *
-   * <p><b>And inside the frame's call chain</b> ({@link #chainOf}, qits-2694), with the same single
-   * scope and the same unwinding: an event or a REST call a listener makes carries the origin trace
+   * <p><b>And inside the frame's call chain</b> ({@link #chainOf}, qits-2694), with the same
+   * per-delivery scope and the same unwinding: an event or a REST call a listener makes carries the origin trace
    * id and the on-behalf-of subject of the event it is handling.
    *
    * <p>Typed listeners are called before raw ones; see the class javadoc for why that is a decision
    * rather than an ordering that happened.
    */
   public void dispatch(String text) {
+    route(text, (listener, delivery) -> delivery.run());
+  }
+
+  /**
+   * The live path (qits-2843): route one frame now, in the order frames arrive, and queue each
+   * wanting listener's delivery on <b>that listener's own lane</b>. A lane runs one delivery at a
+   * time, in the order they were queued, so a listener sees its frames in stream order and never
+   * two at once — while a different listener's lane runs beside it, so one slow listener holds back
+   * nobody but itself.
+   *
+   * <p>The caller must call this in stream order and one frame at a time, which is what {@link
+   * EventStreamSubscriber}'s routing chain does. Routing itself runs no listener body: it reads the
+   * frame and asks raw and durable listeners for their {@code signatures()}, and nothing else.
+   *
+   * <p>What per-listener lanes give up is ordering <em>between</em> listeners: "typed, raw,
+   * durable" is the order deliveries are queued in, and a call order only on {@link #dispatch}.
+   * Two listeners on one frame no longer run one after the other, so neither may assume the other
+   * has seen it.
+   */
+  public void offer(String text) {
+    Context frameContext = vertx.getOrCreateContext();
+    route(text, (listener, delivery) -> laneOf(listener).submit(frameContext, delivery));
+  }
+
+  /** How one listener's delivery of one frame is run: now, or on its lane. */
+  @FunctionalInterface
+  private interface Delivery {
+    void to(Object listener, Runnable delivery);
+  }
+
+  /**
+   * Route one frame and hand each listener's delivery to {@code delivery}, typed first, raw second,
+   * durable last. Each delivery runs inside the frame's {@link CausationScope} and call chain of its
+   * own, established when it runs and unwound after it — the same cause and chain for every listener
+   * on the frame, and nothing left behind on a worker thread that is reused for the life of the
+   * process.
+   */
+  private void route(String text, Delivery delivery) {
     EventFrame frame;
     try {
       frame = CanonicalJson.frame(text);
@@ -218,58 +275,82 @@ public class EventDispatcher {
       LOG.debugf("no listener for signature %s", frame.name());
       return;
     }
-    CausationScope.with(
-        causeOf(frame),
-        () -> ChainContext.with(chainOf(frame), () -> deliver(frame, listeners, raw, durable)));
+    UUID cause = causeOf(frame);
+    ChainContext chain = chainOf(frame);
+    if (listeners != null) {
+      for (QitsEventListener<?> listener : listeners) {
+        delivery.to(listener, scoped(cause, chain, () -> deliverTyped(frame, listener)));
+      }
+    }
+    for (QitsRawEventListener listener : raw) {
+      delivery.to(listener, scoped(cause, chain, () -> deliverRaw(frame, listener)));
+    }
+    for (QitsDurableEventListener listener : durable) {
+      // The funnel decides, not this loop, and it never throws: a listener's failure is reported
+      // rather than raised, so the event stays owed for the catch-up sweep instead of taking the
+      // lane or the other listeners down. A live frame is one of two ways an event can arrive.
+      delivery.to(listener, scoped(cause, chain, () -> funnel.offer(listener, frame)));
+    }
   }
 
-  private void deliver(
-      EventFrame frame,
-      List<QitsEventListener<?>> listeners,
-      List<QitsRawEventListener> raw,
-      List<QitsDurableEventListener> durable) {
-    if (listeners != null) {
-      deliverTyped(frame, listeners);
-    }
-    deliverRaw(frame, raw);
-    deliverDurable(frame, durable);
+  private static Runnable scoped(UUID cause, ChainContext chain, Runnable body) {
+    return () -> CausationScope.with(cause, () -> ChainContext.with(chain, body));
   }
 
   @SuppressWarnings("unchecked")
-  private void deliverTyped(EventFrame frame, List<QitsEventListener<?>> listeners) {
-    for (QitsEventListener<?> listener : listeners) {
-      try {
-        QitsEvent event =
-            (QitsEvent) CanonicalJson.payloadTo(frame.payload(), listener.eventType());
-        ((QitsEventListener<QitsEvent>) listener).onEvent(event);
-      } catch (Exception e) {
-        LOG.errorf(
-            e, "listener %s failed on %s", listener.getClass().getName(), frame.name());
-      }
+  private static void deliverTyped(EventFrame frame, QitsEventListener<?> listener) {
+    try {
+      QitsEvent event = (QitsEvent) CanonicalJson.payloadTo(frame.payload(), listener.eventType());
+      ((QitsEventListener<QitsEvent>) listener).onEvent(event);
+    } catch (Exception e) {
+      LOG.errorf(e, "listener %s failed on %s", listener.getClass().getName(), frame.name());
     }
   }
 
-  /** Same containment as the typed loop, and for the same reason: the caller is a socket callback. */
-  private void deliverRaw(EventFrame frame, List<QitsRawEventListener> listeners) {
-    for (QitsRawEventListener listener : listeners) {
-      try {
-        listener.onFrame(frame);
-      } catch (Exception e) {
-        LOG.errorf(
-            e, "raw listener %s failed on %s", listener.getClass().getName(), frame.name());
-      }
+  /** Same containment as the typed path, and for the same reason: one listener's throw is its own. */
+  private static void deliverRaw(EventFrame frame, QitsRawEventListener listener) {
+    try {
+      listener.onFrame(frame);
+    } catch (Exception e) {
+      LOG.errorf(e, "raw listener %s failed on %s", listener.getClass().getName(), frame.name());
     }
+  }
+
+  private Lane laneOf(Object listener) {
+    return lanes.computeIfAbsent(listener, ignored -> new Lane(listener.getClass().getName()));
   }
 
   /**
-   * The durable path: the funnel decides, not this loop. It never throws — a listener's failure is
-   * reported rather than raised, precisely so the event can stay owed instead of taking the socket
-   * or the other listeners down — so there is no try/catch here and no result to act on. A live
-   * frame is one of two ways an event can arrive, and the catch-up sweep is the other.
+   * One listener's live queue: each delivery is a link in a future chain and starts only once the
+   * one before it has completed, so the listener's deliveries never overlap and never overtake one
+   * another. {@code transform} runs on failure as well as success, so a delivery that threw past
+   * its containment — it never should — costs that frame alone and does not wedge the lane. What
+   * does hold a lane is a listener that never returns, and it holds that lane only.
+   *
+   * <p>Each delivery runs on a worker, on the duplicated context the connector made for its frame.
    */
-  private void deliverDurable(EventFrame frame, List<QitsDurableEventListener> listeners) {
-    for (QitsDurableEventListener listener : listeners) {
-      funnel.offer(listener, frame);
+  static final class Lane {
+
+    private final String owner;
+
+    private Future<Void> tail = Future.succeededFuture();
+
+    Lane(String owner) {
+      this.owner = owner;
+    }
+
+    synchronized void submit(Context frameContext, Runnable delivery) {
+      tail =
+          tail.transform(
+              previous ->
+                  frameContext.executeBlocking(
+                      () -> {
+                        delivery.run();
+                        return null;
+                      },
+                      false));
+      tail.onFailure(
+          failure -> LOG.errorf(failure, "delivery to %s failed past its containment", owner));
     }
   }
 
