@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
 public record EventSelection(String event, List<List<Condition>> when) {
 
   /** At most this many groups in one selection. */
-  public static final int MAX_GROUPS = 8;
+  public static final int MAX_GROUPS = 16;
 
   /** At most this many conditions in one group. */
   public static final int MAX_CONDITIONS = 8;

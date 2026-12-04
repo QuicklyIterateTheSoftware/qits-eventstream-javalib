@@ -368,7 +368,7 @@ boolean same = EventSelectionEvaluator.matches(waitFor, frame.name(), payload); 
   fails, `!entities[].x` included; write `!entities` to say there is no list.
 - **Checked at construction.** An invalid selection cannot exist: the constructor, the text parser
   and `EventSelection.fromJson` throw `EventSelectionException` with a message fit for the caller.
-  Caps: 8 groups, 8 conditions per group, 8 path segments, 256 characters per path, 1024 per value.
+  Caps: 16 groups, 8 conditions per group, 8 path segments, 256 characters per path, 1024 per value.
 
 `EventSelection`, `EventSelection$Condition` and `EventSelection$Op` are registered for reflection
 by this library's extension (qits-2055), so a native consumer that binds a selection from JSON

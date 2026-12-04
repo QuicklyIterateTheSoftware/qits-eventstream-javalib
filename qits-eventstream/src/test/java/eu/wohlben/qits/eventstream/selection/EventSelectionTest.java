@@ -77,9 +77,9 @@ class EventSelectionTest {
 
   @Test
   void theCapsHold() {
-    List<List<Condition>> nineGroups = Collections.nCopies(9, List.of(exists("a")));
-    assertMessage(() -> new EventSelection("E", nineGroups), "9 groups");
-    assertEquals(8, new EventSelection("E", Collections.nCopies(8, List.of(exists("a")))).when().size());
+    List<List<Condition>> seventeenGroups = Collections.nCopies(17, List.of(exists("a")));
+    assertMessage(() -> new EventSelection("E", seventeenGroups), "17 groups; the most is 16");
+    assertEquals(16, new EventSelection("E", Collections.nCopies(16, List.of(exists("a")))).when().size());
 
     List<Condition> nine = Collections.nCopies(9, exists("a"));
     assertMessage(() -> new EventSelection("E", List.of(nine)), "9 conditions");
