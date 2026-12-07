@@ -26,7 +26,7 @@ consumer never names that artifact — it only has to be reachable in the same M
 
 ## The whole public surface
 
-Sixteen types, plus `EventSelectionException`. Everything else in here is how they are kept.
+Seventeen types, plus `EventSelectionException`. Everything else in here is how they are kept.
 
 | | |
 |---|---|
@@ -46,6 +46,7 @@ Sixteen types, plus `EventSelectionException`. Everything else in here is how th
 | `EventSelectionEvaluator` | whether an event matches a selection. |
 | `EventSelectionGrammar` | the compact text form of a selection, as a CLI takes it. |
 | `EventStreamBearer` | who the service is to qits-events. Shipped over its own `quarkus.oidc-client.qits`; declare a bean of it only to take the token from somewhere else. |
+| `PublishObserver` | told about every publish, before the enabled check. A test seam: the contracts kit's `PublishedEvents` implements it, and production has no bean of it. |
 
 Two `@Provider` filters, `CausationClientFilter` and `CausationServerFilter`, apply the header
 automatically; nobody names them, so they are not in the table.
@@ -335,6 +336,28 @@ Nothing here warns about an entity that forgot to participate. That is the qits-
 job (in qits-integrations-quarkus-javalib): its rules require every `@Entity` to either implement
 `CausedRow` or carry `@Uncaused`, so forgetting fails a build and opting out is one reviewable
 line.
+
+#### Observing publishes in tests
+
+`QitsEventBus.publish` tells every `PublishObserver` bean about the event and its resolved parent
+(the rule above) **before** it looks at `qits.eventstream.enabled`, so a `%test` profile that keeps
+the module dark still observes. An observer that throws is a WARN; the other observers and the
+publish carry on. With no observer bean — production — nothing changes.
+
+The contracts kit ships the one a test wants, `PublishedEvents` in
+`eu.wohlben.qits.eventstream.contracts`. The kit is a test-scope dependency and a bean archive (it
+carries a Jandex index), so a consumer's `@QuarkusTest` just injects it:
+
+```java
+@Inject PublishedEvents published;
+
+published.start();                         // clears, opens a window
+service.approve(request);
+assertEquals(List.of("ReleaseApproved"), published.stop());   // distinct names, sorted
+```
+
+It records `QitsEvent.name()` — the wire name — from any thread while a window is open, and keeps
+nothing outside one.
 
 ### Selecting events by their payload
 

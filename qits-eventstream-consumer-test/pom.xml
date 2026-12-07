@@ -51,6 +51,14 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <!-- The contracts kit, at test scope exactly as a consuming service adds it: proves
+                 PublishedEvents is discovered from the kit's own index (qits-3313). -->
+            <groupId>${project.groupId}</groupId>
+            <artifactId>qits-eventstream-contracts</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-junit5</artifactId>
             <scope>test</scope>

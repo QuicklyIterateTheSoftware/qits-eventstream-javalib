@@ -61,6 +61,17 @@
     </dependencies>
 
     <build>
+        <plugins>
+            <plugin>
+                <!-- A BEAN ARCHIVE (qits-3313): PublishedEvents is an @ApplicationScoped bean a
+                     consumer's @QuarkusTest injects, and Quarkus discovers beans in a dependency
+                     only through its META-INF/jandex.idx (or a beans.xml). The kit's other classes
+                     carry no bean-defining annotation, so indexing them adds no bean. Test scope in
+                     every consumer, so no production process ever sees the observer. -->
+                <groupId>io.smallrye</groupId>
+                <artifactId>jandex-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
         <resources>
             <resource>
                 <directory>src/main/resources</directory>

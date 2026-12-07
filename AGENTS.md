@@ -66,7 +66,7 @@ library carries no literal version.
 
 - the root package — `QitsEvent`, `QitsEventBus`, `QitsEventListener`, `QitsRawEventListener`,
   `QitsDurableEventListener`, `CausationScope`, `CausationHeader`, `CausedRow`, `CausationStamp`,
-  `Uncaused`. The public surface, and the only things a consumer should name.
+  `Uncaused`, `PublishObserver`. The public surface, and the only things a consumer should name.
   `CausationClientFilter` and `CausationServerFilter` sit beside them because they share
   `CausationScope`'s package-private `swap`; a consumer never names either.
 - `control/` — `CanonicalJson`, `EventsPublisher`, `EventsQuery`, `Outbox`, `OutboxSweeper`,
@@ -115,6 +115,16 @@ library carries no literal version.
   service (a named, an `ALL` and a replaying durable listener, a raw one, a publisher) against
   pact-jvm's mock server and commits no pact file: one carrying the release version would change on
   every release stamp.
+
+  **The kit is also a bean archive** (qits-3313, `jandex-maven-plugin` in its pom), for one bean:
+  `contracts/PublishedEvents`, the `PublishObserver` a consumer's `@QuarkusTest` injects to ask which
+  event names a window published. `QitsEventBus` calls every observer first — before the enabled
+  check, with the resolved parent, each throw contained at WARN — through an
+  `Instance<PublishObserver>` that may be null on a hand-built bus. The observer lives in the kit and
+  never in `qits-eventstream`, because the kit is test scope everywhere: production has no observer
+  bean, and an unsatisfied `Instance` needs no reflection and nothing from the deployment module.
+  Nothing else in the kit carries a bean-defining annotation, so the index adds no other bean.
+  `qits-eventstream-consumer-test` takes the kit at test scope to prove the discovery.
 
 **THE EXTRACTION RULE, which outlived the extraction.** No `eu.wohlben.qits.*` package other than
 this one may appear in these sources, main or test. It was written inside qits-ci to keep lifting

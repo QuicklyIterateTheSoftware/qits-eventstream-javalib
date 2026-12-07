@@ -5,6 +5,7 @@ import eu.wohlben.qits.eventstream.control.EventsPublisher;
 import eu.wohlben.qits.eventstream.control.Outbox;
 import eu.wohlben.qits.http.ChainContext;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import java.util.Optional;
 import java.util.UUID;
@@ -74,6 +75,11 @@ import org.jboss.logging.Logger;
  * JVM mode, in a native image and under {@code @QuarkusTest}. An application property or {@code
  * QITS_EVENTSTREAM_PUBLISHER} overrides it. Resolved at the same single point as the tier, so the
  * outbox row stores it and a sweep resends what the inline attempt sent.
+ *
+ * <p><b>Every {@link PublishObserver} bean is told first</b> (qits-3313) — before the enabled check,
+ * so a dark {@code %test} suite still observes, and with the resolved parent. A test seam: no
+ * observer bean exists in production, and with none the lookup is an unsatisfied {@code Instance}
+ * that ArC keeps and iterates as empty. An observer's throw is a WARN and nothing more.
  */
 @ApplicationScoped
 public class QitsEventBus {
@@ -83,6 +89,12 @@ public class QitsEventBus {
   @Inject EventsPublisher publisher;
 
   @Inject Outbox outbox;
+
+  /**
+   * The test seam's observers — usually none. May be null where a bus is built without CDI (a
+   * consumer's hand-made subclass in a unit test), which reads as "no observers".
+   */
+  @Inject Instance<PublishObserver> observers;
 
   @ConfigProperty(name = "qits.eventstream.enabled")
   boolean enabled;
@@ -136,13 +148,14 @@ public class QitsEventBus {
    * @param parentEventId the event that caused this one, or null for "unspecified"
    */
   public void publish(QitsEvent event, UUID parentEventId) {
+    UUID parent = parentEventId != null ? parentEventId : CausationScope.current();
+    tellObservers(event, parent);
     if (!enabled) {
       LOG.debugf("eventstream disabled: %s %s not published", event.signature(), event.eventId());
       return;
     }
     String eventId = event.eventId().toString();
     try {
-      UUID parent = parentEventId != null ? parentEventId : CausationScope.current();
       EventEnvelope envelope =
           EventEnvelope.of(
               event,
@@ -161,6 +174,30 @@ public class QitsEventBus {
       outbox.enqueue(eventId, envelope, attempt);
     } catch (Exception e) {
       LOG.warnf(e, "event %s (%s) could not be published or recorded", eventId, event.signature());
+    }
+  }
+
+  /** Every observer, each contained: a throw costs that observer's notice and nothing else. */
+  private void tellObservers(QitsEvent event, UUID parent) {
+    if (observers == null) {
+      return;
+    }
+    try {
+      for (PublishObserver observer : observers) {
+        try {
+          observer.published(event, parent);
+        } catch (Exception e) {
+          LOG.warnf(
+              e,
+              "publish observer %s failed on event %s (%s); the publish goes on",
+              observer.getClass().getName(),
+              event.eventId(),
+              event.signature());
+        }
+      }
+    } catch (Exception e) {
+      // Resolving an observer bean threw — still not a reason for publish to.
+      LOG.warnf(e, "publish observers could not be resolved for event %s", event.eventId());
     }
   }
 }
