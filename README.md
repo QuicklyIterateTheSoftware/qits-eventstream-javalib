@@ -171,6 +171,12 @@ together.
 `qits.eventstream.catchup-interval` and once at startup — which is the cutover case. That is what
 makes a restart, a redeploy or a dropped connection a delay instead of a hole.
 
+The sweep pages in the order qits-events **stored** rows (`order=stored`), resuming after the id of
+the last row it read — never by the publisher's `occurredAt` (qits-3633). An outbox that could not
+deliver stores its row minutes later with the original instant; paged by `occurredAt` that row
+landed behind a watermark already past it, and four verdicts were lost that way on 2026-12-09. This
+needs a qits-events that answers `order=stored`; an older one answers `400` and the sweep waits.
+
 Four things follow, and each of them has bitten somebody:
 
 - **`consumerId()` is storage.** It keys both tables, so it must survive class renames — which is why

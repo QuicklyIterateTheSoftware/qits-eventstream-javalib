@@ -26,18 +26,21 @@ import org.jboss.logging.Logger;
  * <p>Two questions, both answered by {@code GET {qits.events.url}/events/api/events}:
  *
  * <ul>
- *   <li>{@link #after} — the next page of events <b>strictly after</b> a cursor, oldest first. This
- *       is what a watermark is paged forward with, and it is why the log grew an {@code order=asc}
- *       mode: descending walks away from a watermark, so a consumer would have to read all of
- *       history back to its own position and reverse it.
+ *   <li>{@link #after} — the next page of events <b>strictly after</b> a cursor, in the order the
+ *       log <b>stored</b> them ({@code order=stored}). This is what a watermark is paged forward
+ *       with. It was {@code order=asc}, by the publisher's {@code occurredAt}, until qits-3633: a
+ *       publisher's outbox stores a retried row with its original instant minutes after rows that
+ *       happened later, so an {@code occurredAt} watermark had already read past it and the row was
+ *       never offered — four verdicts on 2026-12-09. Storage order is the order rows become
+ *       readable in, so nothing can land behind a watermark on it.
  *   <li>{@link #newest} — the single newest matching event, which is where a consumer that has never
  *       run starts. Descending with {@code limit=1}, the reading the route has always answered.
  * </ul>
  *
- * <p>The cursor is the composite {@code <occurredAt>,<id>} the log hands out, and it is composite
- * because sibling events published by one pipeline run share that run's finish instant: a scalar
- * cursor either repeats a sibling or drops one, and those are exactly the rows a release train is
- * read for.
+ * <p>The cursor is the <b>id of the last row handled</b>: the log resolves where that row was stored
+ * and resumes after it, so the watermark needs nothing but the id it already keeps (an existing
+ * watermark carries on without a migration). The log also holds back rows stored in its last few
+ * seconds, so an insert that commits late cannot be paged past either.
  *
  * <p><b>A failure is {@link Unavailable} and never an empty page.</b> The distinction is
  * load-bearing: an empty page means the consumer has reached the head of the log and its watermark
@@ -123,15 +126,18 @@ public class EventsQuery {
   @ConfigProperty(name = "qits.events.url")
   String eventsUrl;
 
+  /** The log's storage order — see the class comment for why a watermark must not use {@code asc}. */
+  static final String STORED = "stored";
+
   /**
-   * The next page of events after {@code cursor}, oldest first.
+   * The next page of events after {@code cursor}, in the order the log stored them.
    *
    * @param names the event names to filter by; {@code "*"} anywhere in it means no filter at all
-   * @param cursor the composite {@code <occurredAt>,<id>} to resume after, or null to start at the
-   *     oldest row there is
+   * @param cursor the id of the last row handled, to resume after, or null to start at the first
+   *     row the log stored
    */
   EventPage after(Collection<String> names, String cursor, int limit) {
-    StringBuilder query = new StringBuilder("?order=asc&limit=").append(limit);
+    StringBuilder query = new StringBuilder("?order=" + STORED + "&limit=").append(limit);
     appendNames(query, names);
     if (cursor != null && !cursor.isBlank()) {
       query.append("&cursor=").append(encode(cursor));

@@ -39,7 +39,9 @@ import org.jboss.logging.Logger;
  *       Replaying all of history into a consumer that has never run is never the default; a
  *       {@link QitsDurableEventListener#replayFromEpoch()} listener is the opt-in, and continues
  *       paging from the epoch in this same invocation.
- *   <li><b>Page ascending from the watermark</b>, and run every row through {@link DurableFunnel} —
+ *   <li><b>Page forward from the watermark in the log's storage order</b> (qits-3633: never by the
+ *       publisher's {@code occurredAt}, which an outbox retry stores behind rows already read), and
+ *       run every row through {@link DurableFunnel} —
  *       the same funnel the live stream uses, so the claim rows dedupe whatever the stream already
  *       delivered.
  *   <li><b>Advance the watermark only when a page is processed in full.</b> A handler that threw
@@ -821,16 +823,22 @@ public class CatchupSweeper {
   /** Move the watermark to this row and return the cursor that resumes after it. */
   private String advance(String consumerId, EventFrame last) {
     write(consumerId, last.occurredAt(), last.id());
-    return last.occurredAt() + "," + last.id();
+    return last.id();
   }
 
   /**
    * A watermark's cursor, or null for "the start of the log" — a null {@code eventId} is the
    * before-the-first-row state, and the log answers a blank cursor id with a 400, so the absence has
    * to be the absence of the parameter.
+   *
+   * <p><b>The id alone, not {@code <occurredAt>,<id>}</b> (qits-3633). The sweep pages the log in
+   * the order it <em>stored</em> rows, and the log resolves the id to that position. Paging by the
+   * publisher's {@code occurredAt} lost every row an outbox stored late: its instant was already
+   * behind the watermark when it became readable. A watermark written under the old order carries
+   * over as it is — its id still names a row — which is why no migration is needed.
    */
   private static String cursorOf(ConsumerWatermark mark) {
-    return mark.eventId == null ? null : mark.occurredAt + "," + mark.eventId;
+    return mark.eventId;
   }
 
   /**

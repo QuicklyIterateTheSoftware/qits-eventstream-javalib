@@ -113,9 +113,17 @@ public class StubEventsServer implements QuarkusTestResourceLifecycleManager {
     streamRejection = 0;
   }
 
-  /** Put an event in the log this stub serves. Order of seeding does not matter; the route sorts. */
+  /**
+   * Put an event in the log this stub serves. For {@code asc}/{@code desc} the order of seeding does
+   * not matter, the route sorts; it <b>is</b> the storage order {@code order=stored} reads. An id
+   * already in the log is left where it was stored, as the real log's idempotent publish leaves it.
+   */
   public static void seed(String id, String name, Instant occurredAt, String payload) {
-    LOG_ROWS.add(new Logged(id, name, occurredAt, payload));
+    synchronized (LOG_ROWS) {
+      if (LOG_ROWS.stream().noneMatch(row -> row.id().equals(id))) {
+        LOG_ROWS.add(new Logged(id, name, occurredAt, payload));
+      }
+    }
   }
 
   /** Every list query that arrived, as its raw query string — how the wire contract is asserted. */
@@ -242,10 +250,17 @@ public class StubEventsServer implements QuarkusTestResourceLifecycleManager {
                       && path.equals(EventsQuery.EVENTS_PATH)) {
                     record("query", request.headers());
                     QUERIES.add(request.query() == null ? "" : request.query());
+                    String body;
+                    try {
+                      body = page(request.params());
+                    } catch (IllegalArgumentException refused) {
+                      request.response().setStatusCode(400).end(refused.getMessage());
+                      return;
+                    }
                     request
                         .response()
                         .putHeader("Content-Type", "application/json")
-                        .end(page(request.params()));
+                        .end(body);
                     return;
                   }
                   if (request.method().name().equals("PUT")
@@ -318,6 +333,9 @@ public class StubEventsServer implements QuarkusTestResourceLifecycleManager {
    * row more than the page holds, exactly as the service does.
    */
   private static String page(MultiMap params) {
+    if (EventsQuery.STORED.equalsIgnoreCase(params.get("order"))) {
+      return storedPage(params);
+    }
     boolean ascending = "asc".equalsIgnoreCase(params.get("order"));
     int limit = params.get("limit") == null ? 200 : Integer.parseInt(params.get("limit"));
     List<String> names = namesOf(params.get("name"));
@@ -359,6 +377,52 @@ public class StubEventsServer implements QuarkusTestResourceLifecycleManager {
     body.put("events", page);
     // Null on the last page even when that page is full — the property a client must not infer.
     body.put("nextCursor", more && last != null ? last.occurredAt() + "," + last.id() : null);
+    return CanonicalJson.canonicalize(body);
+  }
+
+  /**
+   * {@code order=stored}: the seeded rows in the order they were seeded — this stub's storage order,
+   * which is the point, since a test seeds a late-stored row after one that happened later — resumed
+   * after the row a bare-id cursor names. An id the log does not hold is a 400, as on the real route.
+   */
+  private static String storedPage(MultiMap params) {
+    int limit = params.get("limit") == null ? 200 : Integer.parseInt(params.get("limit"));
+    List<String> names = namesOf(params.get("name"));
+    String cursor = params.get("cursor");
+    List<Logged> rows;
+    synchronized (LOG_ROWS) {
+      rows = new ArrayList<>(LOG_ROWS);
+    }
+    int start = 0;
+    if (cursor != null && !cursor.isBlank()) {
+      start = -1;
+      for (int i = 0; i < rows.size(); i++) {
+        if (rows.get(i).id().equals(cursor)) {
+          start = i + 1;
+          break;
+        }
+      }
+      if (start < 0) {
+        throw new IllegalArgumentException("cursor names no event in the log: " + cursor);
+      }
+    }
+    List<Map<String, Object>> page = new ArrayList<>();
+    Logged last = null;
+    boolean more = false;
+    for (Logged row : rows.subList(start, rows.size())) {
+      if (!names.isEmpty() && !names.contains(row.name())) {
+        continue;
+      }
+      if (page.size() == limit) {
+        more = true;
+        break;
+      }
+      page.add(json(row));
+      last = row;
+    }
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("events", page);
+    body.put("nextCursor", more && last != null ? last.id() : null);
     return CanonicalJson.canonicalize(body);
   }
 

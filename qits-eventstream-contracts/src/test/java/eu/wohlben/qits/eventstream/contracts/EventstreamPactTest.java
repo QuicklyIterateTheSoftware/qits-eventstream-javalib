@@ -67,7 +67,7 @@ class EventstreamPactTest {
         "no initialize row for the replaying listener, no row for the raw one");
     Case replaying = PACT.cases().getLast();
     assertEquals(
-        Map.of("order", "asc", "limit", "200", "name", "ProjectChanged,ProjectCreated"),
+        Map.of("order", "stored", "limit", "200", "name", "ProjectChanged,ProjectCreated"),
         replaying.query(),
         "names sorted, one comma-separated parameter");
   }

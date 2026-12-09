@@ -8,17 +8,14 @@ import jakarta.persistence.Table;
 import java.time.Instant;
 
 /**
- * How far one durable listener has read the event log: the composite {@code (occurredAt, id)} cursor
- * qits-events hands out, kept on this side.
+ * How far one durable listener has read the event log: the last row it read past, kept on this
+ * side. Since qits-3633 the <b>id</b> is the cursor — the log pages in the order it stored rows and
+ * resolves the id to that position — and {@code occurredAt} is kept for the claim prune's horizon.
  *
  * <p>One row per {@code consumerId}, and the row is the consumer's whole memory of where it is.
  * <b>Only the catch-up sweep moves it</b>, and only once a page has been processed in full: live
  * frames arrive ahead of it and never advance it, and a handler that throws leaves it where it was
  * so the event is offered again.
- *
- * <p>Composite for the reason the log's own cursor is: sibling events published by one pipeline run
- * share that run's finish instant, so a watermark of an instant alone would either re-offer a
- * sibling forever or skip one.
  *
  * <p><b>Once the watermark has passed an event, that event is settled forever</b> — for this
  * listener, whether it was handled, skipped by the predicate, or never wanted. That is what makes
@@ -34,7 +31,11 @@ public class ConsumerWatermark extends PanacheEntityBase {
   @Column(name = "listener_id")
   public String listenerId;
 
-  /** The {@code occurredAt} of the last row read past, or the epoch when there is none. */
+  /**
+   * The {@code occurredAt} of the last row read past, or the epoch when there is none. Not the
+   * cursor any more (qits-3633): in storage order it need not rise monotonically, and only the
+   * claim prune reads it, a day back.
+   */
   @Column(name = "occurred_at", nullable = false)
   public Instant occurredAt;
 

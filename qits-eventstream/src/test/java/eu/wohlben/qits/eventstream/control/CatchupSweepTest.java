@@ -41,6 +41,8 @@ class CatchupSweepTest extends EventstreamTestSupport {
   @Inject CatchupSweeper sweeper;
   @Inject EventsQuery query;
   @Inject RecordingDurableListener durable;
+  @Inject DurableFunnel funnel;
+  @Inject eu.wohlben.qits.eventstream.persistence.ConsumerWatermarkRepository watermarks;
 
   @BeforeEach
   void armNothing() {
@@ -144,7 +146,7 @@ class CatchupSweepTest extends EventstreamTestSupport {
    * resumes exactly where the first stopped.
    */
   @Test
-  void theSweepPagesAscendingUntilItReachesTheHead() {
+  void theSweepPagesInStorageOrderUntilItReachesTheHead() {
     durable.wants("ThingHappened");
     durable.replaysFromEpoch();
     List<String> seeded = seedMany(250);
@@ -154,8 +156,8 @@ class CatchupSweepTest extends EventstreamTestSupport {
     assertEquals(seeded, durable.handledIds(), "every row once, oldest first");
     assertEquals(seeded.get(249), watermark(CONSUMER).eventId);
     assertTrue(
-        StubEventsServer.queries().stream().anyMatch(q -> q.contains("order=asc")),
-        "catch-up reads forward: " + StubEventsServer.queries());
+        StubEventsServer.queries().stream().anyMatch(q -> q.contains("order=stored")),
+        "catch-up reads forward in the order the log stored rows: " + StubEventsServer.queries());
     assertTrue(
         StubEventsServer.queries().stream().anyMatch(q -> q.contains("cursor=")),
         "and resumes from its watermark: " + StubEventsServer.queries());
@@ -279,8 +281,81 @@ class CatchupSweepTest extends EventstreamTestSupport {
     EventPage page = query.after(List.of("ThingHappened"), null, 1);
 
     assertEquals(List.of("a-1"), page.events().stream().map(EventFrame::id).toList());
-    assertEquals(T0 + ",a-1", page.nextCursor(), "there is more, and this is where it resumes");
+    assertEquals("a-1", page.nextCursor(), "there is more, and this is where it resumes");
     assertEquals("a-2", query.newest(List.of("ThingHappened")).id());
+  }
+
+  /**
+   * <b>qits-3633: a row the log stored late is still offered</b>, although it happened before a row
+   * this consumer already read past. On 2026-12-09 qits-ci's outbox stored four verdicts of
+   * 08:03-08:04 at 08:05:40-45, after one of 08:05:29 had been stored and swept; paged by {@code
+   * occurredAt}, the watermark was already past all four and they were never offered.
+   */
+  @Test
+  void aFrameStoredLateWithAnEarlierOccurredAtIsStillOffered() {
+    durable.wants("ThingHappened");
+    seed("before", T0);
+    assertEquals(0, sweeper.catchUp(), "initialization at the head");
+
+    seed("happened-later", T0.plusSeconds(146));
+    assertEquals(1, sweeper.catchUp());
+    assertEquals("happened-later", watermark(CONSUMER).eventId);
+
+    // The outbox retry: stored now, with the instant the run actually finished.
+    seed("stored-later", T0.plusSeconds(3));
+    seed("stored-later-too", T0.plusSeconds(30));
+
+    assertEquals(2, sweeper.catchUp(), "both late rows are offered");
+    assertEquals(List.of("happened-later", "stored-later", "stored-later-too"), durable.handledIds());
+    assertEquals("stored-later-too", watermark(CONSUMER).eventId);
+    assertTrue(
+        StubEventsServer.queries().stream().anyMatch(q -> q.contains("cursor=happened-later")),
+        "the watermark resumes from the id it kept: " + StubEventsServer.queries());
+  }
+
+  /**
+   * <b>An outage loses nothing</b>: a frame handled live before the socket dropped is not handled
+   * twice, and every frame stored while the socket was down — including one an outbox stored late,
+   * behind a row the live stream already delivered — arrives on the next sweep.
+   */
+  @Test
+  void framesStoredWhileTheStreamIsDownArriveOnTheNextSweepAndNoneTwice() {
+    durable.wants("ThingHappened");
+    seed("before", T0);
+    assertEquals(0, sweeper.catchUp(), "initialization at the head");
+
+    // Delivered live just before the gateway went away: claimed, the watermark untouched.
+    seed("live", T0.plusSeconds(60));
+    assertEquals(
+        DurableFunnel.Result.HANDLED,
+        funnel.offer(durable, new EventFrame("live", "ThingHappened", T0.plusSeconds(60), "{}", null, null, null)));
+    StubEventsServer.dropStreams();
+
+    // Stored during the outage; nobody broadcast them to this consumer.
+    seed("during-1", T0.plusSeconds(70));
+    seed("during-late", T0.plusSeconds(5));
+    seed("during-2", T0.plusSeconds(80));
+
+    assertEquals(3, sweeper.catchUp(), "the three outage rows, and not the live one again");
+    assertEquals(List.of("live", "during-1", "during-late", "during-2"), durable.handledIds());
+    assertEquals("during-2", watermark(CONSUMER).eventId);
+  }
+
+  /** An existing watermark written under the occurredAt order resumes from its id, no migration. */
+  @Test
+  void aWatermarkWrittenBeforeTheStoredOrderResumesFromItsId() {
+    durable.wants("ThingHappened");
+    seed("old", T0);
+    seed("next", T0.plusSeconds(1));
+    writeWatermark(CONSUMER, T0, "old");
+
+    assertEquals(1, sweeper.catchUp());
+    assertEquals(List.of("next"), durable.handledIds());
+  }
+
+  private void writeWatermark(String consumerId, Instant occurredAt, String eventId) {
+    io.quarkus.narayana.jta.QuarkusTransaction.requiringNew()
+        .run(() -> watermarks.put(consumerId, occurredAt, eventId));
   }
 
   private static void seed(String id, Instant occurredAt) {

@@ -49,7 +49,7 @@ import org.junit.jupiter.api.DynamicTest;
  *       replayFromEpoch()}: {@code CatchupSweeper.initialize(<consumerId>)} reads {@code GET
  *       /events/api/events?limit=1[&name=..]} under {@code no events}.
  *   <li>{@link Feature#CATCH_UP_PAGE} — per durable listener: {@code
- *       CatchupSweeper.catchUp(<consumerId>)} reads {@code ?order=asc&limit=200[&name=..]}, under
+ *       CatchupSweeper.catchUp(<consumerId>)} reads {@code ?order=stored&limit=200[&name=..]}, under
  *       {@code a few recent events} when it takes every event ({@code QitsRawEventListener.ALL}),
  *       else under {@code no events}.
  *   <li>{@link Feature#PUBLISH} — when the service publishes through {@code QitsEventBus}: {@code
@@ -429,10 +429,13 @@ public final class EventstreamPact {
     return query;
   }
 
-  /** {@code EventsQuery.after}'s first page: ascending, the sweep's page size, the names. */
+  /**
+   * {@code EventsQuery.after}'s first page: storage order (qits-3633), the sweep's page size, the
+   * names.
+   */
   private static Map<String, String> pageQuery(Set<String> names) {
     Map<String, String> query = new LinkedHashMap<>();
-    query.put("order", "asc");
+    query.put("order", "stored");
     query.put("limit", Integer.toString(ContractProbe.PAGE_SIZE));
     nameParameter(names, query);
     return query;
